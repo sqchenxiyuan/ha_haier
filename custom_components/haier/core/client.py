@@ -59,6 +59,16 @@ GAS_30DAY_API = f'{STATS_BASE_URL}/device/gas/firewaterheater/v1/getDev30DateGas
 GAS_YEAR_API = f'{STATS_BASE_URL}/device/gas/firewaterheater/v1/getDevYearGasConsumption'
 MONTHLY_API = f'{STATS_BASE_URL}/device/v2/report/firewaterheater/index/01180/period/1m/time/1m'
 
+
+def describe_request_error(error: Exception) -> str:
+    """Return diagnostic fields that cannot include server or request details."""
+    name = type(error).__name__
+    if isinstance(error, aiohttp.ClientResponseError) and type(error.status) is int:
+        if 100 <= error.status <= 599:
+            return f'{name}, HTTP {error.status}'
+    return name
+
+
 def retry_on_exception(exceptions, max_tries=3):
     """
     重试装饰器
@@ -81,10 +91,12 @@ def retry_on_exception(exceptions, max_tries=3):
                     if attempt < max_tries:
                         _LOGGER.warning(
                             "捕获到异常 %s。进行第 %s 次重试...",
-                            type(err).__name__, attempt
+                            describe_request_error(err), attempt
                         )
 
-            _LOGGER.error("达到最大重试次数 (%s): %s", max_tries, last_exception)
+            _LOGGER.error(
+                "达到最大重试次数 (%s): %s", max_tries, describe_request_error(last_exception)
+            )
 
             raise last_exception
 

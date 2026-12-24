@@ -13,7 +13,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 
 from ..const import DOMAIN
-from .client import HaierClient
+from .client import HaierClient, describe_request_error
 from .device import HaierDevice
 from .event import EVENT_DEVICE_CONTROL, EVENT_DEVICE_DATA_CHANGED, EVENT_GATEWAY_DISCONNECTED, \
     EVENT_DEVICE_ONLINE_CHANGED
@@ -49,18 +49,28 @@ class HaierDeviceGateway:
         while True:
             try:
                 await self._connect(target_devices)
-                retry_delay = 1
             except asyncio.CancelledError:
                 _LOGGER.debug("device gateway stopped")
                 return
-            except:
-                _LOGGER.exception("device gateway disconnected. Waiting %ds to retry.", retry_delay)
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 2, 300)
+            except Exception as err:
+                failure = describe_request_error(err)
+            else:
+                retry_delay = 1
+                continue
+
+            # aiohttp errors can include the WebSocket URL with its access token.
+            # Leave the exception handler before sleeping so cancellation cannot
+            # carry that error as its context.
+            _LOGGER.error(
+                "Device gateway disconnected (%s). Waiting %ds to retry.",
+                failure,
+                retry_delay,
+            )
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, 300)
 
     async def _connect(self, target_devices: List[HaierDevice]):
         server = await self._client.get_device_gateway()
-        _LOGGER.debug('device gateway: {}'.format(server))
 
         agClientId = self._client_id
         cancels = []
@@ -91,7 +101,10 @@ class HaierDeviceGateway:
 
                 # 监听事件总线来的控制命令
                 async def control_callback(e):
-                    await self._send_command(ws, agClientId, e.data['deviceId'], e.data['attributes'])
+                    try:
+                        await self._send_command(ws, agClientId, e.data['deviceId'], e.data['attributes'])
+                    except Exception as err:
+                        _LOGGER.error("Failed to send gateway command (%s)", describe_request_error(err))
 
                 cancels.append(listen_event(self._hass, EVENT_DEVICE_CONTROL, control_callback))
 
@@ -104,9 +117,12 @@ class HaierDeviceGateway:
                     elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
                         raise RuntimeError("WebSocket 连接已关闭")
                     elif msg.type == aiohttp.WSMsgType.ERROR:
-                        raise RuntimeError(f"WebSocket 连接发生异常: {ws.exception()}")
+                        error = ws.exception()
+                        if error is not None:
+                            raise error
+                        raise ConnectionError("WebSocket receive failed")
                     else:
-                        _LOGGER.warning("收到未知类型的消息: {}".format(msg.type))
+                        _LOGGER.warning("Ignored unsupported WebSocket message type")
         finally:
             self._set_connected(False)
             fire_event(self._hass, EVENT_GATEWAY_DISCONNECTED, {})
@@ -136,8 +152,8 @@ class HaierDeviceGateway:
                 }))
 
                 _LOGGER.debug('Sending heartbeat')
-            except Exception:
-                _LOGGER.exception('Failed to send heartbeat')
+            except Exception as err:
+                _LOGGER.error('Failed to send heartbeat (%s)', describe_request_error(err))
 
         return async_track_time_interval(self._hass, task, timedelta(seconds=60))
 
@@ -146,9 +162,9 @@ class HaierDeviceGateway:
             for device in devices:
                 try:
                     await self._send_command(ws, agClientId, device.id, {'getAllProperty': 'getAllProperty'})
-                    _LOGGER.debug('Sent force refresh command to device: %s', device.id)
-                except Exception:
-                    _LOGGER.exception('Failed to send force refresh to device: %s', device.id)
+                    _LOGGER.debug('Sent force refresh request')
+                except Exception as err:
+                    _LOGGER.error('Failed to send force refresh request (%s)', describe_request_error(err))
 
         return async_track_time_interval(self._hass, task, timedelta(seconds=60))
 
@@ -160,7 +176,7 @@ class HaierDeviceGateway:
             if device.id in device_online_statues and device_online_statues[device.id] is False:
                 return
 
-            _LOGGER.debug("Fetching snapshot data for device: %s", device.id)
+            _LOGGER.debug("Fetching device snapshot data")
 
             snapshot_data = await self._client.get_device_snapshot_data(device.id)
             fire_event(self._hass, EVENT_DEVICE_DATA_CHANGED, {
@@ -173,7 +189,7 @@ class HaierDeviceGateway:
     async def _parse_message(self, msg):
         msg = json.loads(msg)
         if msg['topic'] != 'GenMsgDown':
-            _LOGGER.debug('Received websocket data: ' + json.dumps(msg))
+            _LOGGER.debug('Ignored WebSocket message without device data')
             return
 
         # {
@@ -204,7 +220,7 @@ class HaierDeviceGateway:
                 })
             return
 
-        _LOGGER.debug('Received websocket data: ' + json.dumps(msg))
+        _LOGGER.debug('Ignored unsupported WebSocket device message')
 
     async def _process_digital_model(self, data):
         # {
